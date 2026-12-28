@@ -1,0 +1,9 @@
+{
+  "appId": "com.r10diamondlaunch.app",
+  "appName": "R10 Diamond Launch",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#070b14"
+  }
+}
