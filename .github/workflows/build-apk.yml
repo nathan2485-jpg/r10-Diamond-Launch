@@ -29,22 +29,23 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Add Android 12+ Bluetooth LE permissions to AndroidManifest.xml
+      - name: Add Android 12+ Bluetooth LE permissions
         run: |
-          python3 - << 'PY'
+          python3 -c '
           path = "android/app/src/main/AndroidManifest.xml"
           xml = open(path, "r", encoding="utf-8").read()
-          perms = '''    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
-    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
-    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
-    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
-'''
+          perms = (
+              "    <uses-permission android:name=\"android.permission.BLUETOOTH\" android:maxSdkVersion=\"30\" />\n"
+              "    <uses-permission android:name=\"android.permission.BLUETOOTH_ADMIN\" android:maxSdkVersion=\"30\" />\n"
+              "    <uses-permission android:name=\"android.permission.BLUETOOTH_SCAN\" android:usesPermissionFlags=\"neverForLocation\" />\n"
+              "    <uses-permission android:name=\"android.permission.BLUETOOTH_CONNECT\" />\n"
+              "    <uses-permission android:name=\"android.permission.ACCESS_FINE_LOCATION\" />\n"
+              "    <uses-feature android:name=\"android.hardware.bluetooth_le\" android:required=\"true\" />\n"
+          )
           if "BLUETOOTH_CONNECT" not in xml:
               xml = xml.replace("<application", perms + "\n    <application", 1)
               open(path, "w", encoding="utf-8").write(xml)
-          PY
+          '
 
       - name: Build Debug APK
         working-directory: android
