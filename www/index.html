@@ -925,19 +925,95 @@
         }
       }
 
+      function parseHexToBytes(val) {
+        if (val instanceof DataView) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+        if (val instanceof Uint8Array) return val;
+        if (typeof val === 'string') {
+          const clean = val.replace(/[^0-9a-fA-F]/g, '');
+          const out = new Uint8Array(clean.length / 2);
+          for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.substr(i * 2, 2), 16);
+          return out;
+        }
+        return new Uint8Array(0);
+      }
+
+      function processRawBleBytes(bytes) {
+        for (let i = 0; i < bytes.length; i++) {
+          const b = bytes[i];
+          if (b === 0x00) {
+            if (state.ble.rxBuffer.length > 0) {
+              const decoded = decodeCobs(state.ble.rxBuffer);
+              state.ble.rxBuffer = [];
+              parseGarminTelemetryFrame(decoded);
+            }
+          } else {
+            state.ble.rxBuffer.push(b);
+          }
+        }
+      }
+
       async function toggleConnectR10() {
-        if (state.ble.connected && state.ble.device) {
+        const capBle = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BluetoothLe;
+
+        if (state.ble.connected) {
           try {
-            state.ble.device.gatt.disconnect();
+            if (capBle && state.ble.deviceId) {
+              await capBle.stopNotifications({
+                deviceId: state.ble.deviceId,
+                service: GARMIN_ML_SERVICE_UUID,
+                characteristic: GARMIN_ML_CHAR_NOTIFY
+              }).catch(() => {});
+              await capBle.disconnect({ deviceId: state.ble.deviceId });
+            } else if (state.ble.device && state.ble.device.gatt) {
+              state.ble.device.gatt.disconnect();
+            }
           } catch (_) {}
           setBleDisconnected();
           showToast('Disconnected from Garmin Approach R10.', 'info');
           return;
         }
 
+        // Native Android / iOS Capacitor BLE path (works inside compiled APK)
+        if (capBle) {
+          try {
+            logBle('Initializing native Capacitor Bluetooth LE...');
+            updateRadarPill('scanning');
+            await capBle.initialize({ androidNeverForLocation: true });
+            // Allow all nearby BLE devices with optional MultiLink service so Approach R10 appears even if it omits the UUID in advertisements
+            const device = await capBle.requestDevice({
+              optionalServices: [GARMIN_ML_SERVICE_UUID, 'battery_service', 'device_information']
+            });
+            const deviceId = device.deviceId;
+            const devName = device.name || 'Approach R10';
+            logBle(`Connecting natively to ${devName} (${deviceId})...`);
+            await capBle.connect({ deviceId });
+
+            const eventKey = `notification|${deviceId}|${GARMIN_ML_SERVICE_UUID}|${GARMIN_ML_CHAR_NOTIFY}`;
+            await capBle.addListener(eventKey, (data) => {
+              if (data && data.value) processRawBleBytes(parseHexToBytes(data.value));
+            });
+            await capBle.startNotifications({
+              deviceId,
+              service: GARMIN_ML_SERVICE_UUID,
+              characteristic: GARMIN_ML_CHAR_NOTIFY
+            });
+
+            state.ble.connected = true;
+            state.ble.deviceId = deviceId;
+            updateRadarPill('connected', devName);
+            logBle(`Connected natively to ${devName} via Android BLE.`);
+            showToast(`Connected to ${devName}!`, 'success');
+          } catch (err) {
+            updateRadarPill('sim');
+            logBle(`Native BLE Notice: ${err ? err.message : 'Connection cancelled'}`);
+            showToast('Pairing cancelled or R10 not found. Ensure the R10 LED is blinking blue.', 'warn');
+          }
+          return;
+        }
+
         if (!navigator.bluetooth) {
           logBle('Web Bluetooth API unavailable in this browser view.');
-          showToast('Web Bluetooth requires Chrome/Edge over HTTPS. Use the Simulator or download this HTML file to pair directly with your R10.', 'warn');
+          showToast('Direct Bluetooth pairing needs Chrome/Edge over HTTPS or the native Android APK. Simulator Mode stays active here.', 'warn');
           return;
         }
 
@@ -983,6 +1059,7 @@
         state.ble.connected = false;
         state.ble.device = null;
         state.ble.server = null;
+        state.ble.deviceId = null;
         state.ble.rxBuffer = [];
         updateRadarPill('sim');
       }
