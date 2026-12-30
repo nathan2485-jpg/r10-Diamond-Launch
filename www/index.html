@@ -644,7 +644,7 @@
                 <span class="text-slate-300 font-semibold">Elevation (Altitude)</span>
                 <span id="cal-elev-val" class="font-bold text-emerald-400 tabular-nums">500 ft</span>
               </div>
-              <input id="cal-elev" type="range" min="0" max="5500" step="100" value="500" class="w-full h-1.5 bg-slate-800 rounded-lg cursor-pointer" />
+              <input id="cal-elev" type="range" min="0" max="7000" step="100" value="820" class="w-full h-1.5 bg-slate-800 rounded-lg cursor-pointer" />
               <p class="text-[11px] text-slate-500 mt-1">Higher elevation lowers air density (e.g. Denver 5,280 ft adds ~7–9% carry).</p>
             </div>
 
@@ -1011,8 +1011,8 @@
         const omegaBack = (backspinRpm * 2 * Math.PI) / 60;
         const omegaSide = (sidespinRpm * 2 * Math.PI) / 60;
         // Spin vector components in world frame
-        const wx = -omegaBack * Math.cos(sprayRad);
-        const wy = omegaBack * Math.sin(sprayRad);
+        const wx = omegaBack * Math.cos(sprayRad);
+        const wy = -omegaBack * Math.sin(sprayRad);
         const wz = omegaSide;
         const omegaMag = Math.hypot(wx, wy, wz);
 
@@ -3759,10 +3759,10 @@
         const elevSlider = document.getElementById('cal-elev');
         const elevVal = document.getElementById('cal-elev-val');
         if (topInput && Number(topInput.value) !== clamped) topInput.value = clamped;
-        if (elevSlider) elevSlider.value = Math.min(6000, clamped);
+        if (elevSlider) elevSlider.value = Math.min(7000, clamped);
         if (elevVal) elevVal.textContent = `${clamped.toLocaleString()} ft`;
         updateEnvironmentDisplay();
-        if (state.view === '2d') drawStadium();
+        drawStadium();
       }
 
       function updateEnvironmentDisplay() {
