@@ -1009,6 +1009,11 @@
         return new Uint8Array([0xb2, 0x02, 0x02, 0x0a, 0x00]);
       }
 
+      function buildStartTiltCalProto() {
+        // WrapperProto { service(38): LaunchMonitorService { start_tilt_cal_request(7): {} } }
+        return new Uint8Array([0xb2, 0x02, 0x02, 0x3a, 0x00]);
+      }
+
       function buildShotConfigProto() {
         const tempF = state.tempF;
         const humFrac = state.humidityPct / 100;
@@ -1137,6 +1142,7 @@
         await sendProtobufRequest(buildStatusRequestProto(), 'StatusRequest');
         await sendProtobufRequest(buildSubscribeLaunchMonitorProto(), 'Subscribe(LAUNCH_MONITOR)');
         await sendProtobufRequest(buildShotConfigProto(), 'ShotConfigRequest');
+        await sendProtobufRequest(buildStartTiltCalProto(), 'StartTiltCalibration');
       }
 
       // ---- Decode Incoming LaunchMonitor.proto WrapperProto ----
@@ -1207,39 +1213,48 @@
           if (d.fieldNum === 2 && d.bytes) {
             const mFields = pbDecodeFields(d.bytes);
             const shotIdField = mFields.find((x) => x.fieldNum === 1);
+            const shotTypeField = mFields.find((x) => x.fieldNum === 2);
             const shotId = shotIdField ? shotIdField.val : null;
+            const shotType = shotTypeField ? (shotTypeField.val === 1 ? 'NORMAL' : 'PRACTICE') : 'UNKNOWN';
             const ballField = mFields.find((x) => x.fieldNum === 3 && x.bytes);
-            if (ballField) {
-              if (shotId !== null && shotId === state.ble.lastShotId) {
-                logBle(`Duplicate shot #${shotId} ignored.`);
-                return;
-              }
-              state.ble.lastShotId = shotId;
-              const bm = pbDecodeFields(ballField.bytes);
-              const getF = (num, def = 0) => {
-                const hit = bm.find((x) => x.fieldNum === num && typeof x.float === 'number');
-                return hit && Number.isFinite(hit.float) ? hit.float : def;
-              };
-              const launchAngleDeg = getF(1, 0);
-              const launchDirDeg = getF(2, 0);
-              const ballSpeedMs = getF(3, 0);
-              const spinAxisDeg = getF(4, 0);
-              const totalSpinRpm = getF(5, 0);
+            const clubField = mFields.find((x) => x.fieldNum === 4 && x.bytes);
 
-              if (ballSpeedMs > 5) {
-                const evMph = ballSpeedMs * 2.23694;
-                const axisRad = (spinAxisDeg * Math.PI) / 180;
-                const backspin = totalSpinRpm > 0 ? Math.abs(totalSpinRpm * Math.cos(axisRad)) : 1800;
-                const sidespin = totalSpinRpm > 0 ? totalSpinRpm * Math.sin(axisRad) : 0;
-                logBle(`LIVE R10 SHOT #${shotId ?? '?'}: ${evMph.toFixed(1)} mph | LA ${launchAngleDeg.toFixed(1)}° | Dir ${launchDirDeg.toFixed(1)}° | Spin ${Math.round(totalSpinRpm)} rpm`);
-                recordSwing({
-                  exitVeloMph: evMph,
-                  launchAngleDeg,
-                  sprayAngleDeg: launchDirDeg,
-                  backspinRpm: backspin,
-                  sidespinRpm: sidespin
-                });
-              }
+            logBle(`RX Metrics #${shotId ?? '?'} (${shotType}) — ball:${ballField ? 'YES' : 'NO'} club:${clubField ? 'YES' : 'NO'}`);
+
+            if (!ballField) {
+              logBle('No BallMetrics in shot (R10 saw bat swing but did not lock onto ball flight).');
+              return;
+            }
+            if (shotId !== null && shotId === state.ble.lastShotId) {
+              logBle(`Duplicate shot #${shotId} ignored.`);
+              return;
+            }
+            state.ble.lastShotId = shotId;
+            const bm = pbDecodeFields(ballField.bytes);
+            const getF = (num, def = 0) => {
+              const hit = bm.find((x) => x.fieldNum === num && typeof x.float === 'number');
+              return hit && Number.isFinite(hit.float) ? hit.float : def;
+            };
+            const launchAngleDeg = getF(1, 0);
+            const launchDirDeg = getF(2, 0);
+            const ballSpeedMs = getF(3, 0);
+            const spinAxisDeg = getF(4, 0);
+            const totalSpinRpm = getF(5, 0);
+            const evMph = ballSpeedMs * 2.23694;
+
+            logBle(`LIVE R10 SHOT #${shotId ?? '?'}: ${evMph.toFixed(1)} mph (${ballSpeedMs.toFixed(2)} m/s) | LA ${launchAngleDeg.toFixed(1)}° | Dir ${launchDirDeg.toFixed(1)}° | Spin ${Math.round(totalSpinRpm)} rpm`);
+
+            if (ballSpeedMs > 2) {
+              const axisRad = (spinAxisDeg * Math.PI) / 180;
+              const backspin = totalSpinRpm > 0 ? Math.abs(totalSpinRpm * Math.cos(axisRad)) : 1800;
+              const sidespin = totalSpinRpm > 0 ? totalSpinRpm * Math.sin(axisRad) : 0;
+              recordSwing({
+                exitVeloMph: evMph,
+                launchAngleDeg,
+                sprayAngleDeg: launchDirDeg,
+                backspinRpm: backspin,
+                sidespinRpm: sidespin
+              });
             }
           }
           if (d.fieldNum === 3 && d.bytes) {
@@ -1293,6 +1308,9 @@
           // Device-initiated protobuf request (alerts, shots, state changes!)
           if (msg.length >= 4) {
             ackBody.push(msg[2], msg[3], 0, 0, 0, 0, 0, 0, 0);
+          }
+          if (msg.length > 28) {
+            logBle(`RX B313 alert packet (${msg.length}B, proto ${msg.length - 16}B)`);
           }
           if (msg.length > 16) {
             handleWrapperProto(msg.slice(16));
@@ -1349,8 +1367,117 @@
         }
       }
 
+      state.ble.manualDisconnect = false;
+      state.ble.reconnecting = false;
+      state.ble.wakeLock = null;
+
+      async function requestScreenWakeLock() {
+        try {
+          if ('wakeLock' in navigator && !state.ble.wakeLock) {
+            state.ble.wakeLock = await navigator.wakeLock.request('screen');
+            state.ble.wakeLock.addEventListener('release', () => { state.ble.wakeLock = null; });
+            logBle('Screen Wake Lock active (display will stay awake while hitting).');
+          }
+        } catch (_) {}
+      }
+
+      function releaseScreenWakeLock() {
+        try {
+          if (state.ble.wakeLock) {
+            state.ble.wakeLock.release();
+            state.ble.wakeLock = null;
+          }
+        } catch (_) {}
+      }
+
+      async function connectGattWithRetries(device, maxAttempts = 4) {
+        let lastErr = null;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          try {
+            logBle(`Connecting GATT (${attempt}/${maxAttempts}) to ${device.name || 'Approach R10'}...`);
+            const server = await device.gatt.connect();
+            // Give Android/Garmin BLE stack time to settle service discovery (matches GarminR10Client)
+            await new Promise((r) => setTimeout(r, 900));
+            if (!server.connected) {
+              throw new Error('GATT dropped during settle window');
+            }
+            const service = await server.getPrimaryService(GARMIN_ML_SERVICE_UUID);
+            let notifyChar = null;
+            let writeChar = null;
+            for (const pair of GARMIN_CHAR_PAIRS) {
+              try {
+                notifyChar = await service.getCharacteristic(pair.notify);
+                writeChar = await service.getCharacteristic(pair.write);
+                logBle(`Using GATT pair ${pair.notify.slice(4, 8)} / ${pair.write.slice(4, 8)}`);
+                break;
+              } catch (_) {}
+            }
+            if (!notifyChar || !writeChar) {
+              throw new Error('Garmin MultiLink characteristics not found.');
+            }
+
+            state.ble.connected = true;
+            state.ble.device = device;
+            state.ble.server = server;
+            state.ble.notifyChar = notifyChar;
+            state.ble.writeChar = writeChar;
+            state.ble.headerByte = 0x00;
+            state.ble.handshakeComplete = false;
+            state.ble.protoCounter = 0;
+            state.ble.rxBuffer = [];
+            state.ble.writeQueue = Promise.resolve();
+
+            await notifyChar.startNotifications();
+            notifyChar.removeEventListener('characteristicvaluechanged', handleBleNotification);
+            notifyChar.addEventListener('characteristicvaluechanged', handleBleNotification);
+
+            updateRadarPill('standby', device.name || 'Approach R10');
+            document.getElementById('btn-wake-r10').classList.remove('hidden');
+            document.getElementById('btn-wake-r10').classList.add('inline-flex');
+            requestScreenWakeLock();
+
+            const hsPayload = new Uint8Array([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]);
+            logBle('TX BleBaseDevice Handshake (00 000000000000000000010000)...');
+            await sendBytesWithHeader(hsPayload);
+            return true;
+          } catch (err) {
+            lastErr = err;
+            logBle(`GATT attempt ${attempt}/${maxAttempts} failed: ${err ? err.message : err}`);
+            if (attempt < maxAttempts) {
+              await new Promise((r) => setTimeout(r, 1500));
+            }
+          }
+        }
+        throw lastErr || new Error('Could not establish GATT connection.');
+      }
+
+      async function handleUnexpectedDisconnect() {
+        const dev = state.ble.device;
+        if (state.ble.manualDisconnect || !dev || state.ble.reconnecting) {
+          setBleDisconnected();
+          return;
+        }
+        state.ble.connected = false;
+        state.ble.handshakeComplete = false;
+        state.ble.reconnecting = true;
+        logBle('Garmin R10 link dropped — auto-reconnecting...');
+        updateRadarPill('scanning');
+        try {
+          await new Promise((r) => setTimeout(r, 1500));
+          await connectGattWithRetries(dev, 4);
+          showToast('Reconnected to Garmin Approach R10!', 'success');
+        } catch (err) {
+          logBle(`Auto-reconnect failed: ${err ? err.message : err}`);
+          setBleDisconnected();
+          showToast('Garmin R10 disconnected. Tap "Pair R10" to reconnect.', 'warn');
+        } finally {
+          state.ble.reconnecting = false;
+        }
+      }
+
       async function toggleConnectR10() {
-        if (state.ble.connected && state.ble.device) {
+        if ((state.ble.connected || state.ble.reconnecting) && state.ble.device) {
+          state.ble.manualDisconnect = true;
           try {
             state.ble.device.gatt.disconnect();
           } catch (_) {}
@@ -1366,6 +1493,7 @@
         }
 
         try {
+          state.ble.manualDisconnect = false;
           logBle('Scanning for Garmin Approach R10 (Service 6a4e2800)...');
           updateRadarPill('scanning');
           const device = await navigator.bluetooth.requestDevice({
@@ -1373,53 +1501,8 @@
             optionalServices: [GARMIN_ML_SERVICE_UUID, 'battery_service', 'device_information']
           });
 
-          device.addEventListener('gattserverdisconnected', () => {
-            logBle('Garmin R10 disconnected.');
-            setBleDisconnected();
-            showToast('Garmin R10 connection lost.', 'warn');
-          });
-
-          logBle(`Connecting to ${device.name || 'Approach R10'}...`);
-          const server = await device.gatt.connect();
-          const service = await server.getPrimaryService(GARMIN_ML_SERVICE_UUID);
-
-          let notifyChar = null;
-          let writeChar = null;
-          for (const pair of GARMIN_CHAR_PAIRS) {
-            try {
-              notifyChar = await service.getCharacteristic(pair.notify);
-              writeChar = await service.getCharacteristic(pair.write);
-              logBle(`Using GATT pair ${pair.notify.slice(4, 8)} / ${pair.write.slice(4, 8)}`);
-              break;
-            } catch (_) {}
-          }
-
-          if (!notifyChar || !writeChar) {
-            throw new Error('Garmin MultiLink characteristics not found.');
-          }
-
-          state.ble.connected = true;
-          state.ble.device = device;
-          state.ble.server = server;
-          state.ble.notifyChar = notifyChar;
-          state.ble.writeChar = writeChar;
-          state.ble.headerByte = 0x00;
-          state.ble.handshakeComplete = false;
-          state.ble.protoCounter = 0;
-          state.ble.rxBuffer = [];
-
-          await notifyChar.startNotifications();
-          notifyChar.addEventListener('characteristicvaluechanged', handleBleNotification);
-
-          updateRadarPill('standby', device.name || 'Approach R10');
-          document.getElementById('btn-wake-r10').classList.remove('hidden');
-          document.getElementById('btn-wake-r10').classList.add('inline-flex');
-
-          // Exact BleBaseDevice.PerformHandShake: _mHeader=0x00, SendBytes("000000000000000000010000")
-          const hsPayload = new Uint8Array([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]);
-          logBle('TX BleBaseDevice Handshake (00 000000000000000000010000)...');
-          await sendBytesWithHeader(hsPayload);
-
+          device.addEventListener('gattserverdisconnected', handleUnexpectedDisconnect);
+          await connectGattWithRetries(device, 4);
           showToast(`Connected to ${device.name || 'Garmin Approach R10'} — arming radar...`, 'success');
         } catch (err) {
           updateRadarPill('sim');
@@ -1427,13 +1510,14 @@
             logBle('Pairing cancelled by user.');
           } else {
             logBle(`BLE Notice: ${err ? err.message : 'Unable to access Bluetooth'}`);
-            showToast('Bluetooth pairing unavailable or failed — Simulator Mode stays active.', 'info');
+            showToast('Could not complete GATT handshake — make sure Garmin Golf is closed and tap Pair R10 again.', 'warn');
           }
         }
       }
 
       function setBleDisconnected() {
         state.ble.connected = false;
+        state.ble.reconnecting = false;
         state.ble.device = null;
         state.ble.server = null;
         state.ble.writeChar = null;
@@ -1443,6 +1527,7 @@
         state.ble.protoCounter = 0;
         state.ble.rxBuffer = [];
         state.ble.pendingProtoResolve = null;
+        releaseScreenWakeLock();
         document.getElementById('btn-wake-r10').classList.add('hidden');
         document.getElementById('btn-wake-r10').classList.remove('inline-flex');
         updateRadarPill('sim');
