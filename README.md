@@ -1,6 +1,6 @@
 # R10 Diamond Launch — Android APK Project
 
-## Option 1: Build the APK automatically on GitHub (No Android Studio needed)
+## Option 1: Build the APK automatically on GitHub (No Android Studio needed) - Currently Bluetooth Not Working in APK 
 1. Create a new repository on GitHub and upload all files from this folder (including `.github/workflows/build-apk.yml`).
 2. Open the **Actions** tab on GitHub and wait ~2 minutes for **Build Android Debug APK** to finish.
 3. Download the `r10-diamond-launch-debug-apk` artifact, unzip `app-debug.apk`, and install it on your Android phone (enable *Install unknown apps* if prompted).
