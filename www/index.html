@@ -105,6 +105,9 @@
           <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="22"></line></svg>
         </button>
 
+        <button id="btn-wake-r10" class="hidden items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-300 font-bold text-xs transition" title="Send WakeUp + Subscribe to arm R10 radar">
+          Wake R10
+        </button>
         <button id="btn-connect-r10" class="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition shadow-lg shadow-emerald-500/20">
           <span id="r10-status-dot" class="w-2 h-2 rounded-full bg-slate-950/60"></span>
           <span id="r10-connect-label">Pair R10</span>
@@ -831,8 +834,22 @@
       }
 
       // ============================================================
-      // 3. GARMIN APPROACH R10 WEB BLUETOOTH PROTOCOL (BLE + COBS + CRC16)
+      // 3. GARMIN APPROACH R10 PROTOCOL (MULTILINK + GFDI + PROTOBUF)
       // ============================================================
+      const GARMIN_CHAR_PAIRS = [
+        { notify: '6a4e2810-667b-11e3-949a-0800200c9a66', write: '6a4e2820-667b-11e3-949a-0800200c9a66' },
+        { notify: '6a4e2811-667b-11e3-949a-0800200c9a66', write: '6a4e2821-667b-11e3-949a-0800200c9a66' },
+        { notify: '6a4e2812-667b-11e3-949a-0800200c9a66', write: '6a4e2822-667b-11e3-949a-0800200c9a66' }
+      ];
+
+      state.ble.writeChar = null;
+      state.ble.notifyChar = null;
+      state.ble.headerByte = null;
+      state.ble.gfdiSeq = 0;
+      state.ble.protoReqId = 1;
+      state.ble.lastShotId = null;
+      state.ble.writeQueue = Promise.resolve();
+
       function logBle(msg) {
         const el = document.getElementById('ble-console');
         if (!el) return;
@@ -841,6 +858,36 @@
         line.textContent = `[${ts}] ${msg}`;
         el.appendChild(line);
         el.scrollTop = el.scrollHeight;
+      }
+
+      function bytesToHex(arr) {
+        return Array.from(arr).map((b) => b.toString(16).padStart(2, '0')).join(' ');
+      }
+
+      function encodeCobs(bytes) {
+        const out = [];
+        let codeIdx = 0;
+        out.push(0);
+        let code = 1;
+        for (let i = 0; i < bytes.length; i++) {
+          if (bytes[i] === 0) {
+            out[codeIdx] = code;
+            codeIdx = out.length;
+            out.push(0);
+            code = 1;
+          } else {
+            out.push(bytes[i]);
+            code++;
+            if (code === 0xff) {
+              out[codeIdx] = code;
+              codeIdx = out.length;
+              out.push(0);
+              code = 1;
+            }
+          }
+        }
+        out[codeIdx] = code;
+        return new Uint8Array(out);
       }
 
       function decodeCobs(bytes) {
@@ -873,45 +920,371 @@
         return crc & 0xffff;
       }
 
-      function parseGarminTelemetryFrame(frame) {
-        // Inspect decoded GFDI/Protobuf payload for floating-point ball telemetry fields
-        // Garmin R10 transmits ball speed (m/s), launch angle (deg), launch direction (deg), spin (rpm)
-        if (frame.length < 12) return;
-        const crcCalc = crc16Garmin(frame.slice(0, frame.length - 2));
-        const crcRecv = frame[frame.length - 2] | (frame[frame.length - 1] << 8);
-        if (crcCalc !== crcRecv) {
-          logBle(`Frame received (${frame.length} B), CRC mismatch (expected 0x${crcCalc.toString(16)}).`);
+      // ---- Minimal Protobuf Reader/Writer for LaunchMonitor.proto ----
+      function pbEncodeVarint(val) {
+        const out = [];
+        let v = val >>> 0;
+        while (v > 0x7f) {
+          out.push((v & 0x7f) | 0x80);
+          v >>>= 7;
+        }
+        out.push(v);
+        return out;
+      }
+
+      function pbFieldFloat(fieldNum, floatVal) {
+        const buf = new ArrayBuffer(4);
+        new DataView(buf).setFloat32(0, floatVal, true);
+        return [...pbEncodeVarint((fieldNum << 3) | 5), ...new Uint8Array(buf)];
+      }
+
+      function pbFieldBytes(fieldNum, bytes) {
+        return [...pbEncodeVarint((fieldNum << 3) | 2), ...pbEncodeVarint(bytes.length), ...bytes];
+      }
+
+      function pbDecodeFields(bytes) {
+        const fields = [];
+        let i = 0;
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        while (i < bytes.length) {
+          let tag = 0, shift = 0;
+          while (i < bytes.length) {
+            const b = bytes[i++];
+            tag |= (b & 0x7f) << shift;
+            if ((b & 0x80) === 0) break;
+            shift += 7;
+          }
+          const fieldNum = tag >>> 3;
+          const wireType = tag & 0x07;
+          if (fieldNum === 0) break;
+          if (wireType === 0) {
+            let val = 0;
+            shift = 0;
+            while (i < bytes.length) {
+              const b = bytes[i++];
+              val |= (b & 0x7f) << shift;
+              if ((b & 0x80) === 0) break;
+              shift += 7;
+            }
+            fields.push({ fieldNum, wireType, val: val >>> 0 });
+          } else if (wireType === 2) {
+            let len = 0;
+            shift = 0;
+            while (i < bytes.length) {
+              const b = bytes[i++];
+              len |= (b & 0x7f) << shift;
+              if ((b & 0x80) === 0) break;
+              shift += 7;
+            }
+            if (i + len > bytes.length) break;
+            fields.push({ fieldNum, wireType, bytes: bytes.slice(i, i + len) });
+            i += len;
+          } else if (wireType === 5) {
+            if (i + 4 > bytes.length) break;
+            const f32 = dv.getFloat32(i, true);
+            fields.push({ fieldNum, wireType, float: f32 });
+            i += 4;
+          } else if (wireType === 1) {
+            if (i + 8 > bytes.length) break;
+            fields.push({ fieldNum, wireType, double: dv.getFloat64(i, true) });
+            i += 8;
+          } else {
+            break;
+          }
+        }
+        return fields;
+      }
+
+      // Exact LaunchMonitor.proto outgoing payloads
+      function buildSubscribeLaunchMonitorProto() {
+        // WrapperProto { event(30): EventSharing { subscribe_request(1): SubscribeRequest { alerts(1): AlertMessage { type(1): LAUNCH_MONITOR(8) } } } }
+        return new Uint8Array([0xf2, 0x01, 0x06, 0x0a, 0x04, 0x0a, 0x02, 0x08, 0x08]);
+      }
+
+      function buildWakeUpProto() {
+        // WrapperProto { service(38): LaunchMonitorService { wake_up_request(3): WakeUpRequest {} } }
+        return new Uint8Array([0xb2, 0x02, 0x02, 0x1a, 0x00]);
+      }
+
+      function buildStatusRequestProto() {
+        // WrapperProto { service(38): LaunchMonitorService { status_request(1): StatusRequest {} } }
+        return new Uint8Array([0xb2, 0x02, 0x02, 0x0a, 0x00]);
+      }
+
+      function buildShotConfigProto() {
+        const tempC = (state.tempF - 32) * (5 / 9);
+        const humFrac = state.humidityPct / 100;
+        const altM = state.elevFt * 0.3048;
+        const rho = computeAirDensity(state.tempF, state.elevFt, state.humidityPct);
+        const teeRangeM = 2.13; // ~7 ft behind hitter
+        const inner = [
+          ...pbFieldFloat(1, tempC),
+          ...pbFieldFloat(2, humFrac),
+          ...pbFieldFloat(3, altM),
+          ...pbFieldFloat(4, rho),
+          ...pbFieldFloat(5, teeRangeM)
+        ];
+        const svc = pbFieldBytes(11, inner); // shot_config_request = 11
+        return new Uint8Array(pbFieldBytes(38, svc)); // service = 38
+      }
+
+      // ---- GFDI Framing + BLE Chunked Writer ----
+      function queueBleWrite(bytes) {
+        if (!state.ble.writeChar) return Promise.resolve();
+        state.ble.writeQueue = state.ble.writeQueue.then(async () => {
+          try {
+            if (state.ble.writeChar.properties && state.ble.writeChar.properties.writeWithoutResponse) {
+              await state.ble.writeChar.writeValueWithoutResponse(bytes);
+            } else {
+              await state.ble.writeChar.writeValue(bytes);
+            }
+          } catch (err) {
+            logBle(`BLE Write Error: ${err ? err.message : err}`);
+          }
+        });
+        return state.ble.writeQueue;
+      }
+
+      async function sendGfdiFrame(msgType, payloadBytes) {
+        if (state.ble.headerByte === null) {
+          logBle('Cannot send GFDI frame: MultiLink handle not registered yet.');
           return;
         }
-        logBle(`Valid GFDI frame (${frame.length} B, CRC OK). Decoding telemetry...`);
-        // Extract IEEE-754 float32 ball speed if present in protobuf shot packet
-        const dv = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
-        for (let i = 4; i < frame.length - 16; i++) {
-          // Protobuf wire type 5 (32-bit float) for field 1 (0x0d)
-          if (frame[i] === 0x0d) {
-            const speedMs = dv.getFloat32(i + 1, true);
-            if (speedMs > 15 && speedMs < 65) {
-              const evMph = speedMs * 2.23694;
-              const laDeg = dv.getFloat32(i + 6, true);
-              const dirDeg = dv.getFloat32(i + 11, true);
-              if (Number.isFinite(laDeg) && laDeg > -30 && laDeg < 80) {
-                logBle(`R10 Shot: ${evMph.toFixed(1)} mph, LA ${laDeg.toFixed(1)}°, Dir ${dirDeg.toFixed(1)}°`);
-                recordSwing({
-                  exitVeloMph: evMph,
-                  launchAngleDeg: laDeg,
-                  sprayAngleDeg: Number.isFinite(dirDeg) ? dirDeg : 0,
-                  backspinRpm: 2000
-                });
-                return;
+        const totalLen = 2 + 2 + payloadBytes.length + 2;
+        const raw = new Uint8Array(totalLen);
+        const dv = new DataView(raw.buffer);
+        dv.setUint16(0, totalLen, true);
+        dv.setUint16(2, msgType, true);
+        raw.set(payloadBytes, 4);
+        const crc = crc16Garmin(raw.slice(0, totalLen - 2));
+        dv.setUint16(totalLen - 2, crc, true);
+
+        const cobs = encodeCobs(raw);
+        const framed = new Uint8Array(cobs.length + 2);
+        framed[0] = 0x00;
+        framed.set(cobs, 1);
+        framed[framed.length - 1] = 0x00;
+
+        // Split into 19-byte chunks prefixed with per-connection MultiLink headerByte
+        for (let offset = 0; offset < framed.length; offset += 19) {
+          const slice = framed.slice(offset, offset + 19);
+          const packet = new Uint8Array(slice.length + 1);
+          packet[0] = state.ble.headerByte;
+          packet.set(slice, 1);
+          await queueBleWrite(packet);
+        }
+      }
+
+      async function sendProtobufRequest(protoBytes, label) {
+        const reqId = state.ble.protoReqId++;
+        // GFDI 5043 Protobuf Request transport header (10 bytes: reqId u16, offset u32, totalLen u32)
+        const payload = new Uint8Array(10 + protoBytes.length);
+        const dv = new DataView(payload.buffer);
+        dv.setUint16(0, reqId, true);
+        dv.setUint32(2, 0, true);
+        dv.setUint32(6, protoBytes.length, true);
+        payload.set(protoBytes, 10);
+        logBle(`TX ${label} (GFDI 5043, req #${reqId}, ${protoBytes.length}B proto)`);
+        await sendGfdiFrame(5043, payload);
+      }
+
+      async function sendGfdiAck(origMsgType) {
+        const ackPayload = new Uint8Array(3);
+        const dv = new DataView(ackPayload.buffer);
+        dv.setUint16(0, origMsgType, true);
+        ackPayload[2] = 0x00; // ACK
+        await sendGfdiFrame(5000, ackPayload);
+      }
+
+      async function armGarminR10() {
+        if (!state.ble.connected || state.ble.headerByte === null) {
+          showToast('Connect to Garmin R10 first.', 'warn');
+          return;
+        }
+        logBle('Arming Approach R10 (Subscribe -> WakeUp -> ShotConfig -> Status)...');
+        await sendProtobufRequest(buildSubscribeLaunchMonitorProto(), 'Subscribe(LAUNCH_MONITOR)');
+        await new Promise((r) => setTimeout(r, 180));
+        await sendProtobufRequest(buildWakeUpProto(), 'WakeUpRequest');
+        await new Promise((r) => setTimeout(r, 180));
+        await sendProtobufRequest(buildShotConfigProto(), 'ShotConfigRequest');
+        await new Promise((r) => setTimeout(r, 180));
+        await sendProtobufRequest(buildStatusRequestProto(), 'StatusRequest');
+      }
+
+      // ---- Decode Incoming LaunchMonitor.proto WrapperProto ----
+      const R10_STATE_NAMES = ['STANDBY (White)', 'INTERFERENCE TEST', 'WAITING — READY (Green)', 'RECORDING', 'PROCESSING', 'ERROR'];
+
+      function handleWrapperProto(protoBytes) {
+        const top = pbDecodeFields(protoBytes);
+        for (const f of top) {
+          // Field 30: EventSharing
+          if (f.fieldNum === 30 && f.bytes) {
+            const evFields = pbDecodeFields(f.bytes);
+            for (const ef of evFields) {
+              if (ef.fieldNum === 2 && ef.bytes) {
+                logBle('RX SubscribeResponse: Launch Monitor alerts active.');
+              }
+              // Field 3: AlertNotification
+              if (ef.fieldNum === 3 && ef.bytes) {
+                const notifFields = pbDecodeFields(ef.bytes);
+                for (const nf of notifFields) {
+                  // Field 1001: AlertDetails
+                  if (nf.fieldNum === 1001 && nf.bytes) {
+                    handleAlertDetails(nf.bytes);
+                  }
+                }
+              }
+            }
+          }
+          // Field 38: LaunchMonitorService
+          if (f.fieldNum === 38 && f.bytes) {
+            const svcFields = pbDecodeFields(f.bytes);
+            for (const sf of svcFields) {
+              if (sf.fieldNum === 2 && sf.bytes) {
+                // StatusResponse { state(1): State { state(1): StateType } }
+                const st = pbDecodeFields(sf.bytes).find((x) => x.fieldNum === 1 && x.bytes);
+                if (st) updateR10StateFromProto(st.bytes);
+              }
+              if (sf.fieldNum === 4 && sf.bytes) {
+                const res = pbDecodeFields(sf.bytes).find((x) => x.fieldNum === 1);
+                const code = res ? res.val : 0;
+                const label = code === 0 ? 'SUCCESS' : code === 1 ? 'ALREADY_AWAKE' : 'UNKNOWN_ERROR';
+                logBle(`RX WakeUpResponse: ${label}`);
+              }
+              if (sf.fieldNum === 12 && sf.bytes) {
+                logBle('RX ShotConfigResponse: OK');
               }
             }
           }
         }
       }
 
+      function updateR10StateFromProto(stateBytes) {
+        const stField = pbDecodeFields(stateBytes).find((x) => x.fieldNum === 1);
+        const stVal = stField ? stField.val : 0;
+        const name = R10_STATE_NAMES[stVal] || `STATE_${stVal}`;
+        logBle(`R10 State -> ${name}`);
+        const devName = (state.ble.device && state.ble.device.name) || 'Approach R10';
+        if (stVal === 2) {
+          updateRadarPill('ready', devName);
+        } else if (stVal === 0) {
+          updateRadarPill('standby', devName);
+        }
+      }
+
+      function handleAlertDetails(detailsBytes) {
+        const dets = pbDecodeFields(detailsBytes);
+        for (const d of dets) {
+          // Field 1: State
+          if (d.fieldNum === 1 && d.bytes) {
+            updateR10StateFromProto(d.bytes);
+          }
+          // Field 2: Metrics
+          if (d.fieldNum === 2 && d.bytes) {
+            const mFields = pbDecodeFields(d.bytes);
+            const shotIdField = mFields.find((x) => x.fieldNum === 1);
+            const shotId = shotIdField ? shotIdField.val : null;
+            const ballField = mFields.find((x) => x.fieldNum === 3 && x.bytes);
+            if (ballField) {
+              if (shotId !== null && shotId === state.ble.lastShotId) {
+                logBle(`Duplicate shot #${shotId} ignored.`);
+                return;
+              }
+              state.ble.lastShotId = shotId;
+              const bm = pbDecodeFields(ballField.bytes);
+              const getF = (num, def = 0) => {
+                const hit = bm.find((x) => x.fieldNum === num && typeof x.float === 'number');
+                return hit && Number.isFinite(hit.float) ? hit.float : def;
+              };
+              const launchAngleDeg = getF(1, 0);
+              const launchDirDeg = getF(2, 0);
+              const ballSpeedMs = getF(3, 0);
+              const spinAxisDeg = getF(4, 0);
+              const totalSpinRpm = getF(5, 0);
+
+              if (ballSpeedMs > 5) {
+                const evMph = ballSpeedMs * 2.23694;
+                const axisRad = (spinAxisDeg * Math.PI) / 180;
+                const backspin = totalSpinRpm > 0 ? Math.abs(totalSpinRpm * Math.cos(axisRad)) : 1800;
+                const sidespin = totalSpinRpm > 0 ? totalSpinRpm * Math.sin(axisRad) : 0;
+                logBle(`LIVE R10 SHOT #${shotId ?? '?'}: ${evMph.toFixed(1)} mph | LA ${launchAngleDeg.toFixed(1)}° | Dir ${launchDirDeg.toFixed(1)}° | Spin ${Math.round(totalSpinRpm)} rpm`);
+                recordSwing({
+                  exitVeloMph: evMph,
+                  launchAngleDeg,
+                  sprayAngleDeg: launchDirDeg,
+                  backspinRpm: backspin,
+                  sidespinRpm: sidespin
+                });
+              }
+            }
+          }
+          // Field 3: Error
+          if (d.fieldNum === 3 && d.bytes) {
+            const errF = pbDecodeFields(d.bytes).find((x) => x.fieldNum === 1);
+            const codes = ['UNKNOWN', 'OVERHEATING', 'RADAR_SATURATION', 'PLATFORM_TILTED'];
+            const msg = codes[errF ? errF.val : 0] || 'ERROR';
+            logBle(`R10 Alert Error: ${msg}`);
+            if (msg === 'PLATFORM_TILTED') {
+              showToast('Garmin R10 reports PLATFORM_TILTED — level the tripod (~10° tilt).', 'warn');
+            }
+          }
+        }
+      }
+
+      function parseGarminTelemetryFrame(frame) {
+        if (frame.length < 6) return;
+        const crcCalc = crc16Garmin(frame.slice(0, frame.length - 2));
+        const crcRecv = frame[frame.length - 2] | (frame[frame.length - 1] << 8);
+        if (crcCalc !== crcRecv) {
+          logBle(`RX frame (${frame.length}B) CRC mismatch.`);
+          return;
+        }
+        const dv = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+        const msgType = dv.getUint16(2, true);
+        const body = frame.slice(4, frame.length - 2);
+
+        // GFDI 5000 = Response/ACK
+        if (msgType === 5000) return;
+
+        // GFDI 5043 (Protobuf Request from R10) or 5044 (Protobuf Response)
+        if (msgType === 5043 || msgType === 5044) {
+          if (msgType === 5043) sendGfdiAck(5043);
+          if (body.length > 10) {
+            handleWrapperProto(body.slice(10));
+          }
+          return;
+        }
+
+        // Fallback: scan body for WrapperProto field 30 (0xf2 0x01) or 38 (0xb2 0x02)
+        for (let i = 0; i < body.length - 2; i++) {
+          if ((body[i] === 0xf2 && body[i + 1] === 0x01) || (body[i] === 0xb2 && body[i + 1] === 0x02)) {
+            handleWrapperProto(body.slice(i));
+            return;
+          }
+        }
+      }
+
       function handleBleNotification(event) {
         const value = new Uint8Array(event.target.value.buffer);
-        for (let i = 0; i < value.length; i++) {
+        if (value.length === 0) return;
+
+        // MultiLink Control Message (starts with 0x00)
+        if (value[0] === 0x00 && value.length >= 14 && value[1] === 0x01) {
+          const status = value[12];
+          if (status === 0x00) {
+            const handle = value[13];
+            state.ble.headerByte = handle;
+            logBle(`MultiLink GFDI registered! Assigned handle = 0x${handle.toString(16).padStart(2, '0')}`);
+            armGarminR10();
+          } else {
+            logBle(`MultiLink registration status = 0x${status.toString(16)} (${bytesToHex(value)})`);
+          }
+          return;
+        }
+
+        // Strip MultiLink handle byte prefix if registered
+        const start = (state.ble.headerByte !== null && value[0] === state.ble.headerByte) ? 1 : 0;
+        for (let i = start; i < value.length; i++) {
           const b = value[i];
           if (b === 0x00) {
             if (state.ble.rxBuffer.length > 0) {
@@ -925,95 +1298,19 @@
         }
       }
 
-      function parseHexToBytes(val) {
-        if (val instanceof DataView) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
-        if (val instanceof Uint8Array) return val;
-        if (typeof val === 'string') {
-          const clean = val.replace(/[^0-9a-fA-F]/g, '');
-          const out = new Uint8Array(clean.length / 2);
-          for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.substr(i * 2, 2), 16);
-          return out;
-        }
-        return new Uint8Array(0);
-      }
-
-      function processRawBleBytes(bytes) {
-        for (let i = 0; i < bytes.length; i++) {
-          const b = bytes[i];
-          if (b === 0x00) {
-            if (state.ble.rxBuffer.length > 0) {
-              const decoded = decodeCobs(state.ble.rxBuffer);
-              state.ble.rxBuffer = [];
-              parseGarminTelemetryFrame(decoded);
-            }
-          } else {
-            state.ble.rxBuffer.push(b);
-          }
-        }
-      }
-
       async function toggleConnectR10() {
-        const capBle = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BluetoothLe;
-
-        if (state.ble.connected) {
+        if (state.ble.connected && state.ble.device) {
           try {
-            if (capBle && state.ble.deviceId) {
-              await capBle.stopNotifications({
-                deviceId: state.ble.deviceId,
-                service: GARMIN_ML_SERVICE_UUID,
-                characteristic: GARMIN_ML_CHAR_NOTIFY
-              }).catch(() => {});
-              await capBle.disconnect({ deviceId: state.ble.deviceId });
-            } else if (state.ble.device && state.ble.device.gatt) {
-              state.ble.device.gatt.disconnect();
-            }
+            state.ble.device.gatt.disconnect();
           } catch (_) {}
           setBleDisconnected();
           showToast('Disconnected from Garmin Approach R10.', 'info');
           return;
         }
 
-        // Native Android / iOS Capacitor BLE path (works inside compiled APK)
-        if (capBle) {
-          try {
-            logBle('Initializing native Capacitor Bluetooth LE...');
-            updateRadarPill('scanning');
-            await capBle.initialize({ androidNeverForLocation: true });
-            // Allow all nearby BLE devices with optional MultiLink service so Approach R10 appears even if it omits the UUID in advertisements
-            const device = await capBle.requestDevice({
-              optionalServices: [GARMIN_ML_SERVICE_UUID, 'battery_service', 'device_information']
-            });
-            const deviceId = device.deviceId;
-            const devName = device.name || 'Approach R10';
-            logBle(`Connecting natively to ${devName} (${deviceId})...`);
-            await capBle.connect({ deviceId });
-
-            const eventKey = `notification|${deviceId}|${GARMIN_ML_SERVICE_UUID}|${GARMIN_ML_CHAR_NOTIFY}`;
-            await capBle.addListener(eventKey, (data) => {
-              if (data && data.value) processRawBleBytes(parseHexToBytes(data.value));
-            });
-            await capBle.startNotifications({
-              deviceId,
-              service: GARMIN_ML_SERVICE_UUID,
-              characteristic: GARMIN_ML_CHAR_NOTIFY
-            });
-
-            state.ble.connected = true;
-            state.ble.deviceId = deviceId;
-            updateRadarPill('connected', devName);
-            logBle(`Connected natively to ${devName} via Android BLE.`);
-            showToast(`Connected to ${devName}!`, 'success');
-          } catch (err) {
-            updateRadarPill('sim');
-            logBle(`Native BLE Notice: ${err ? err.message : 'Connection cancelled'}`);
-            showToast('Pairing cancelled or R10 not found. Ensure the R10 LED is blinking blue.', 'warn');
-          }
-          return;
-        }
-
         if (!navigator.bluetooth) {
           logBle('Web Bluetooth API unavailable in this browser view.');
-          showToast('Direct Bluetooth pairing needs Chrome/Edge over HTTPS or the native Android APK. Simulator Mode stays active here.', 'warn');
+          showToast('Direct Bluetooth pairing needs Chrome or Edge over HTTPS. Simulator Mode stays active here.', 'warn');
           return;
         }
 
@@ -1034,23 +1331,51 @@
           logBle(`Connecting to ${device.name || 'Approach R10'}...`);
           const server = await device.gatt.connect();
           const service = await server.getPrimaryService(GARMIN_ML_SERVICE_UUID);
-          const notifyChar = await service.getCharacteristic(GARMIN_ML_CHAR_NOTIFY);
-          await notifyChar.startNotifications();
-          notifyChar.addEventListener('characteristicvaluechanged', handleBleNotification);
+
+          // Find first available notify/write pair (2810/2820, 2811/2821, or 2812/2822)
+          let notifyChar = null;
+          let writeChar = null;
+          for (const pair of GARMIN_CHAR_PAIRS) {
+            try {
+              notifyChar = await service.getCharacteristic(pair.notify);
+              writeChar = await service.getCharacteristic(pair.write);
+              logBle(`Using GATT pair ${pair.notify.slice(4, 8)} / ${pair.write.slice(4, 8)}`);
+              break;
+            } catch (_) {}
+          }
+
+          if (!notifyChar || !writeChar) {
+            throw new Error('Garmin MultiLink characteristics not found.');
+          }
 
           state.ble.connected = true;
           state.ble.device = device;
           state.ble.server = server;
-          updateRadarPill('connected', device.name || 'Approach R10');
-          logBle(`Connected & subscribed to MultiLink notifications on ${device.name || 'Approach R10'}.`);
-          showToast(`Connected to ${device.name || 'Garmin Approach R10'}!`, 'success');
+          state.ble.notifyChar = notifyChar;
+          state.ble.writeChar = writeChar;
+          state.ble.headerByte = null;
+          state.ble.rxBuffer = [];
+
+          await notifyChar.startNotifications();
+          notifyChar.addEventListener('characteristicvaluechanged', handleBleNotification);
+
+          updateRadarPill('standby', device.name || 'Approach R10');
+          document.getElementById('btn-wake-r10').classList.remove('hidden');
+          document.getElementById('btn-wake-r10').classList.add('inline-flex');
+
+          // Send MultiLink Register GFDI (service = 0x0001, client_uuid = 0x01, ML unreliable = 0x00)
+          const regMl = new Uint8Array([0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]);
+          logBle('TX MultiLink Register GFDI (0x0001)...');
+          await queueBleWrite(regMl);
+
+          showToast(`Connected to ${device.name || 'Garmin Approach R10'} — arming radar...`, 'success');
         } catch (err) {
           updateRadarPill('sim');
           if (err && err.name === 'NotFoundError') {
             logBle('Pairing cancelled by user.');
           } else {
             logBle(`BLE Notice: ${err ? err.message : 'Unable to access Bluetooth'}`);
-            showToast('Bluetooth pairing unavailable here — Simulator Mode stays active so you can test all features.', 'info');
+            showToast('Bluetooth pairing unavailable or failed — Simulator Mode stays active.', 'info');
           }
         }
       }
@@ -1059,8 +1384,12 @@
         state.ble.connected = false;
         state.ble.device = null;
         state.ble.server = null;
-        state.ble.deviceId = null;
+        state.ble.writeChar = null;
+        state.ble.notifyChar = null;
+        state.ble.headerByte = null;
         state.ble.rxBuffer = [];
+        document.getElementById('btn-wake-r10').classList.add('hidden');
+        document.getElementById('btn-wake-r10').classList.remove('inline-flex');
         updateRadarPill('sim');
       }
 
@@ -1072,13 +1401,20 @@
         const btnLabel = document.getElementById('r10-connect-label');
         const btnDot = document.getElementById('r10-status-dot');
 
-        if (status === 'connected') {
-          pill.className = 'inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-semibold';
+        if (status === 'ready' || status === 'connected') {
+          pill.className = 'inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/60 text-emerald-300 text-xs font-semibold';
           dot.className = 'w-2 h-2 rounded-full bg-emerald-400 pulse-dot';
-          text.textContent = `${name} · Ready`;
-          meta.textContent = 'Live BLE radar stream active — swing to capture ball flight.';
+          text.textContent = `${name} · Armed (Green)`;
+          meta.textContent = 'Radar armed and waiting for ball impact — take your swing!';
           btnLabel.textContent = 'Disconnect';
           btnDot.className = 'w-2 h-2 rounded-full bg-emerald-950';
+        } else if (status === 'standby') {
+          pill.className = 'inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-sky-500/15 border border-sky-400/40 text-sky-300 text-xs font-semibold';
+          dot.className = 'w-2 h-2 rounded-full bg-white pulse-dot';
+          text.textContent = `${name} · Handshaking`;
+          meta.textContent = 'Connected — sending MultiLink + WakeUp handshake. Tap "Wake R10" if LED stays white.';
+          btnLabel.textContent = 'Disconnect';
+          btnDot.className = 'w-2 h-2 rounded-full bg-sky-950';
         } else if (status === 'scanning') {
           pill.className = 'inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-sky-500/15 border border-sky-500/40 text-sky-300 text-xs font-semibold';
           dot.className = 'w-2 h-2 rounded-full bg-sky-400 pulse-dot';
@@ -1949,6 +2285,7 @@
         });
 
         document.getElementById('btn-connect-r10').addEventListener('click', toggleConnectR10);
+        document.getElementById('btn-wake-r10').addEventListener('click', armGarminR10);
 
         document.getElementById('btn-audio-toggle').addEventListener('click', () => {
           state.audioEnabled = !state.audioEnabled;
